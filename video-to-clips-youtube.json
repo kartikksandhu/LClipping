@@ -1,0 +1,299 @@
+{
+  "name": "Video to AI Clips to YouTube",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Make clips from a video",
+        "formDescription": "Paste a YouTube or Kick link. Clips are cut, subtitled and uploaded to YouTube.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "url",
+              "placeholder": "https://youtu.be/...",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "layout",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "fit"
+                  },
+                  {
+                    "option": "stack"
+                  },
+                  {
+                    "option": "center"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Video Form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "5b0c6a52-3c1e-4f0e-9a41-0c1d2e3f4a5b"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://helper:8000/download",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ url: $json.url }) }}",
+        "options": {
+          "timeout": 3600000
+        }
+      },
+      "name": "Download",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        470,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://helper:8000/transcribe",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ path: $json.path }) }}",
+        "options": {
+          "timeout": 3600000
+        }
+      },
+      "name": "Transcribe",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const segs = $input.first().json.segments || [];\nconst chunks = [];\nlet cur = [], startT = 0;\n\nfor (const s of segs) {\n  if (!cur.length) startT = s.start;\n  cur.push(`[${s.start}] ${s.text}`);\n  if (s.end - startT > 480) { chunks.push(cur.join(\"\\n\")); cur = []; }\n}\nif (cur.length) chunks.push(cur.join(\"\\n\"));\n\nconst prompt = (t) => `Transcript lines are formatted [startSeconds] text.\n\nFind up to 3 self-contained moments. Each moment MUST last between 25 and 55 seconds, so \"end\" minus \"start\" must be at least 25. Use several consecutive transcript lines to reach that length. Each needs a strong hook and a funny, surprising or insightful payoff, and must start and end at natural sentence boundaries.\n\nReturn JSON: {\"clips\":[{\"start\":number,\"end\":number,\"title\":string (max 70 chars),\"description\":string,\"score\":number 1-10}]}\n\nTRANSCRIPT:\n${t}`;\n\nreturn chunks.map(t => ({\n  json: {\n    body: {\n      model: \"qwen3.5:4b\",\n      stream: false,\n      think: false,\n      format: \"json\",\n      options: { temperature: 0.3, num_ctx: 16384 },\n      messages: [\n        { role: \"system\", content: \"You find viral short-form clips in video transcripts. Respond with JSON only.\" },\n        { role: \"user\", content: prompt(t) }\n      ]\n    }\n  }\n}));"
+      },
+      "name": "Chunk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        930,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "name": "Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const all = [];\nfor (const item of $input.all()) {\n  let r;\n  try { r = JSON.parse(item.json.message.content); } catch { continue; }\n  for (const c of r.clips ?? []) {\n    const d = c.end - c.start;\n    if (d >= 8 && d <= 65 && c.start >= 0) all.push(c);\n  }\n}\nall.sort((a, b) => b.score - a.score);\n\nconst picked = [];\nfor (const c of all) {\n  if (!picked.some(p => c.start < p.end && c.end > p.start)) picked.push(c);\n  if (picked.length >= 3) break;\n}\nreturn picked.map(c => ({ json: c }));"
+      },
+      "name": "Pick best",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1390,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://helper:8000/clip",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  path: $('Download').first().json.path,\n  start: $json.start,\n  end: $json.end,\n  layout: $('Video Form').first().json.layout || 'fit',\n  bg: 'blur',\n  bar: true,\n  cam: 'br',\n  cam_w: 0.25,\n  cam_h: 0.25,\n  hook: $json.title,\n  subs: true,\n  sub_y: ($('Video Form').first().json.layout || 'fit') === 'fit' ? 1400 : 1500\n}) }}",
+        "options": {
+          "timeout": 1800000
+        }
+      },
+      "name": "Clip",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const picks = $('Pick best').all();\nreturn $input.all().map((it, i) => ({\n  json: {\n    path: it.json.path,\n    title: picks[i].json.title,\n    description: picks[i].json.description\n  }\n}));"
+      },
+      "name": "Attach info",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1850,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $json.path }}",
+        "options": {}
+      },
+      "name": "Read file",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        2080,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "video",
+        "operation": "upload",
+        "title": "={{ $('Attach info').all()[$itemIndex].json.title }}",
+        "regionCode": "NL",
+        "categoryId": "22",
+        "binaryProperty": "data",
+        "options": {
+          "description": "={{ $('Attach info').all()[$itemIndex].json.description }} #Shorts",
+          "privacyStatus": "private"
+        }
+      },
+      "name": "Upload to YouTube",
+      "type": "n8n-nodes-base.youTube",
+      "typeVersion": 1,
+      "position": [
+        2310,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Video Form": {
+      "main": [
+        [
+          {
+            "node": "Download",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download": {
+      "main": [
+        [
+          {
+            "node": "Transcribe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe": {
+      "main": [
+        [
+          {
+            "node": "Chunk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunk": {
+      "main": [
+        [
+          {
+            "node": "Ollama",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama": {
+      "main": [
+        [
+          {
+            "node": "Pick best",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick best": {
+      "main": [
+        [
+          {
+            "node": "Clip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clip": {
+      "main": [
+        [
+          {
+            "node": "Attach info",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach info": {
+      "main": [
+        [
+          {
+            "node": "Read file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read file": {
+      "main": [
+        [
+          {
+            "node": "Upload to YouTube",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

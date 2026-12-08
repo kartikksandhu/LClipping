@@ -1,0 +1,8 @@
+@"
+models/
+media/
+*.mp4
+*.wav
+*.ass
+.env
+"@ | Set-Content -Encoding ascii .gitignore
