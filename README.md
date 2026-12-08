@@ -1,4 +1,4 @@
-# clips-yt-auto
+# LClipping
 
 Paste a YouTube or Kick link, get vertical, subtitled YouTube Shorts uploaded automatically. Everything runs on your own PC with free, local tools. No paid APIs.
 
