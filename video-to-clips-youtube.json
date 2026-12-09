@@ -1,20 +1,21 @@
 {
-  "name": "Video to AI Clips to YouTube",
+  "name": "Video to AI Shorts v2",
   "nodes": [
     {
       "parameters": {
-        "formTitle": "Make clips from a video",
-        "formDescription": "Paste a YouTube or Kick link. Clips are cut, subtitled and uploaded to YouTube.",
+        "formTitle": "Make Shorts from a video",
+        "formDescription": "Paste a YouTube or Kick link. The best moments are found, edited and uploaded.",
         "formFields": {
           "values": [
             {
-              "fieldLabel": "url",
+              "fieldLabel": "Video link",
               "placeholder": "https://youtu.be/...",
               "requiredField": true
             },
             {
-              "fieldLabel": "layout",
+              "fieldLabel": "Layout",
               "fieldType": "dropdown",
+              "requiredField": true,
               "fieldOptions": {
                 "values": [
                   {
@@ -27,8 +28,57 @@
                     "option": "center"
                   }
                 ]
-              },
-              "requiredField": true
+              }
+            },
+            {
+              "fieldLabel": "Max clips",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "3"
+                  },
+                  {
+                    "option": "1"
+                  },
+                  {
+                    "option": "2"
+                  },
+                  {
+                    "option": "4"
+                  },
+                  {
+                    "option": "5"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Privacy",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "private"
+                  },
+                  {
+                    "option": "unlisted"
+                  },
+                  {
+                    "option": "public"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Topic focus (optional)",
+              "placeholder": "e.g. AI, startups, coding tips"
+            },
+            {
+              "fieldLabel": "Names / keywords (optional)",
+              "placeholder": "Names and jargon to spell right, e.g. Ollama, Kubernetes"
             }
           ]
         },
@@ -49,7 +99,7 @@
         "url": "http://helper:8000/download",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ url: $json.url }) }}",
+        "jsonBody": "={{ JSON.stringify({ url: $('Video Form').first().json['Video link'] }) }}",
         "options": {
           "timeout": 3600000
         }
@@ -68,7 +118,7 @@
         "url": "http://helper:8000/transcribe",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ path: $json.path }) }}",
+        "jsonBody": "={{ JSON.stringify({ path: $json.path, prompt: $('Video Form').first().json['Names / keywords (optional)'] || '' }) }}",
         "options": {
           "timeout": 3600000
         }
@@ -83,7 +133,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const segs = $input.first().json.segments || [];\nconst chunks = [];\nlet cur = [], startT = 0;\n\nfor (const s of segs) {\n  if (!cur.length) startT = s.start;\n  cur.push(`[${s.start}] ${s.text}`);\n  if (s.end - startT > 480) { chunks.push(cur.join(\"\\n\")); cur = []; }\n}\nif (cur.length) chunks.push(cur.join(\"\\n\"));\n\nconst prompt = (t) => `Transcript lines are formatted [startSeconds] text.\n\nFind up to 3 self-contained moments. Each moment MUST last between 25 and 55 seconds, so \"end\" minus \"start\" must be at least 25. Use several consecutive transcript lines to reach that length. Each needs a strong hook and a funny, surprising or insightful payoff, and must start and end at natural sentence boundaries.\n\nReturn JSON: {\"clips\":[{\"start\":number,\"end\":number,\"title\":string (max 70 chars),\"description\":string,\"score\":number 1-10}]}\n\nTRANSCRIPT:\n${t}`;\n\nreturn chunks.map(t => ({\n  json: {\n    body: {\n      model: \"qwen3.5:4b\",\n      stream: false,\n      think: false,\n      format: \"json\",\n      options: { temperature: 0.3, num_ctx: 16384 },\n      messages: [\n        { role: \"system\", content: \"You find viral short-form clips in video transcripts. Respond with JSON only.\" },\n        { role: \"user\", content: prompt(t) }\n      ]\n    }\n  }\n}));"
+        "jsCode": "const MODEL = \"qwen3.5:4b\";          // change this if you use another Ollama model\nconst MIN = 22, MAX = 58;             // clip length limits in seconds\nconst form = $('Video Form').first().json;\nconst meta = $('Download').first().json;\nconst tr = $('Transcribe').first().json;\nconst segs = tr.segments || [];\nconst focus = String(form['Topic focus (optional)'] || '').trim();\nconst ctx = meta.title ? `\\nVideo title: \"${meta.title}\"${meta.uploader ? \" by \" + meta.uploader : \"\"}.` : \"\";\n\nconst SYSTEM = \"You are a senior short-form video editor who has cut hundreds of viral Shorts, Reels and TikToks from podcasts, interviews, streams and tutorials. You pick moments people watch to the end, share and comment on. You are strict: weak moments are never returned. Respond with JSON only.\";\n\n// Overlapping windows (7 min, 1 min overlap) so a good moment is never cut in half by a window edge\nconst WINDOW = 420, OVERLAP = 60;\nconst windows = [];\nlet i = 0;\nwhile (i < segs.length) {\n  const t0 = segs[i].start;\n  let j = i;\n  while (j + 1 < segs.length && segs[j + 1].end - t0 <= WINDOW) j++;\n  windows.push(segs.slice(i, j + 1));\n  if (j >= segs.length - 1) break;\n  const nextStart = segs[j].end - OVERLAP;\n  let k = i + 1;\n  while (k < j && segs[k].start < nextStart) k++;\n  i = Math.max(k, i + 1);\n}\n\nconst prompt = (win) => {\n  const lines = win.map(s => `[${s.start.toFixed(1)}-${s.end.toFixed(1)}] ${s.text}`).join(\"\\n\");\n  return `You are choosing clips for YouTube Shorts from a transcript.${ctx}\n\nEach transcript line looks like: [start-end] text   (times in seconds)\n\nWHAT MAKES A GREAT CLIP\n1. It opens with a hook in the first sentence: a bold claim, a surprising fact, a question, the start of a story, a strong opinion or a conflict. It never opens with a greeting, filler (\"so\", \"um\", \"okay\") or a reference to something the viewer has not heard (\"as I said\", \"that's why\", \"this one\").\n2. It makes sense on its own, with no earlier context.\n3. It has a payoff (a punchline, an answer, a lesson, a twist or a clear conclusion) and it ends right after it. Never end mid-thought.\n4. The content is genuinely interesting: counter-intuitive ideas, concrete numbers or examples, mistakes and lessons, emotional or funny stories, strong opinions, practical tips, clear \"why\" and \"how\" explanations.\n5. Length: ${MIN} to ${MAX} seconds. Use several consecutive lines to reach it.\n\nSKIP: intros and outros, sponsor reads, housekeeping, \"like and subscribe\", small talk, long setup without payoff, lists of names, anything that needs earlier context.\n${focus ? `PREFER moments about: ${focus}.\\n` : \"\"}\nSCORING (be strict): 10 = would go viral, 8-9 = very strong, 7 = good, below 7 = do not return it.\nReturn at most 4 clips. Return fewer, or an empty list, if there are no strong moments.\n\nTIMES: \"start\" must be copied from the start of the first line you choose and \"end\" from the end of the last line you choose. Never invent times.\n\nReturn only JSON in this shape:\n{\"clips\":[{\"start\":<seconds>,\"end\":<seconds>,\"hook_line\":\"<first sentence of the clip, copied from the transcript>\",\"why\":\"<one short sentence on why it works>\",\"score\":<7-10>}]}\n\nTRANSCRIPT:\n${lines}`;\n};\n\nreturn windows.map(w => ({\n  json: {\n    body: {\n      model: MODEL, stream: false, think: false, format: \"json\",\n      options: { temperature: 0.3, num_ctx: 12288 },\n      messages: [{ role: \"system\", content: SYSTEM }, { role: \"user\", content: prompt(w) }]\n    }\n  }\n}));"
       },
       "name": "Chunk",
       "type": "n8n-nodes-base.code",
@@ -101,10 +151,10 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.body) }}",
         "options": {
-          "timeout": 600000
+          "timeout": 900000
         }
       },
-      "name": "Ollama",
+      "name": "Find moments",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -114,9 +164,9 @@
     },
     {
       "parameters": {
-        "jsCode": "const all = [];\nfor (const item of $input.all()) {\n  let r;\n  try { r = JSON.parse(item.json.message.content); } catch { continue; }\n  for (const c of r.clips ?? []) {\n    const d = c.end - c.start;\n    if (d >= 8 && d <= 65 && c.start >= 0) all.push(c);\n  }\n}\nall.sort((a, b) => b.score - a.score);\n\nconst picked = [];\nfor (const c of all) {\n  if (!picked.some(p => c.start < p.end && c.end > p.start)) picked.push(c);\n  if (picked.length >= 3) break;\n}\nreturn picked.map(c => ({ json: c }));"
+        "jsCode": "const MODEL = \"qwen3.5:4b\";          // change this if you use another Ollama model\nconst MIN = 22, MAX = 58;             // clip length limits in seconds\nconst form = $('Video Form').first().json;\nconst meta = $('Download').first().json;\nconst tr = $('Transcribe').first().json;\nconst segs = tr.segments || [];\nconst focus = String(form['Topic focus (optional)'] || '').trim();\nconst ctx = meta.title ? `\\nVideo title: \"${meta.title}\"${meta.uploader ? \" by \" + meta.uploader : \"\"}.` : \"\";\n\nconst N = Math.max(1, Math.min(8, parseInt(form['Max clips']) || 3));\nconst energy = tr.energy || [];\n\nconst SYSTEM_B = \"You write YouTube Shorts titles and descriptions that earn clicks honestly. Respond with JSON only.\";\nconst BAD_OPEN = /^(hi|hello|hey|welcome|good (morning|evening|afternoon)|so,? (today|in this)|in this video|thanks for|thank you for|don't forget|like and|subscribe|um+|uh+)\\b/i;\nconst HOOK = new Set([\"secret\",\"never\",\"always\",\"biggest\",\"worst\",\"best\",\"crazy\",\"insane\",\"mistake\",\"mistakes\",\"truth\",\"nobody\",\"everyone\",\"actually\",\"wrong\",\"stop\",\"why\",\"how\",\"learn\",\"changed\",\"million\",\"billion\",\"free\",\"easy\",\"hard\",\"problem\",\"reason\",\"lesson\",\"wait\",\"wow\",\"unbelievable\",\"shocking\",\"honestly\",\"literally\",\"imagine\",\"fail\",\"failed\",\"win\",\"won\"]);\n\nconst meanE = (a, b) => {\n  if (!energy.length) return 0;\n  const i = Math.max(0, Math.floor(a)), j = Math.min(energy.length, Math.floor(b) + 1);\n  if (j <= i) return 0;\n  let s = 0; for (let k = i; k < j; k++) s += energy[k];\n  return s / (j - i);\n};\nconst nearest = (key, val) => {\n  let bi = 0, bd = Infinity;\n  for (let k = 0; k < segs.length; k++) { const d = Math.abs(segs[k][key] - val); if (d < bd) { bd = d; bi = k; } }\n  return bi;\n};\nconst endsSentence = t => /[.?!\u2026][\"')\\]]?\\s*$/.test(String(t || \"\").trim());\nconst overlap = (a, b) => a.start < b.end && a.end > b.start;\n\n// Snap the AI's rough times to real sentence boundaries from the transcript\nfunction snap(s, e) {\n  if (!segs.length) return null;\n  const i = nearest(\"start\", s);\n  let j = Math.max(nearest(\"end\", e), i);\n  const start = segs[i].start;\n  while (segs[j].end - start < MIN && j + 1 < segs.length) j++;\n  while (segs[j].end - start > MAX && j > i) j--;\n  for (let x = 0; x < 2 && !endsSentence(segs[j].text) && j + 1 < segs.length && segs[j + 1].end - start <= MAX; x++) j++;\n  const end = segs[j].end, dur = end - start;\n  if (dur < MIN * 0.7 || dur > MAX * 1.08) return null;\n  return { start, end, i, j };\n}\n\n// 1) clips suggested by the AI\nconst found = [];\nfor (const item of $input.all()) {\n  let r; try { r = JSON.parse(item.json.message.content); } catch (e) { continue; }\n  for (const c of (r && Array.isArray(r.clips) ? r.clips : [])) {\n    const s = Number(c.start), e = Number(c.end), ai = Number(c.score);\n    if (!isFinite(s) || !isFinite(e) || e <= s || !isFinite(ai) || ai < 6) continue;\n    const sn = snap(s, e);\n    if (!sn) continue;\n    let score = ai + 0.5 * meanE(sn.start, sn.end);\n    if (BAD_OPEN.test(segs[sn.i].text.trim())) score -= 2;\n    if (endsSentence(segs[sn.j].text)) score += 0.3;\n    found.push({ ...sn, score, source: \"ai\" });\n  }\n}\nconst pick = (cands, n, already = []) => {\n  const out = [];\n  for (const c of [...cands].sort((a, b) => b.score - a.score)) {\n    if ([...already, ...out].some(p => overlap(c, p))) continue;\n    out.push(c);\n    if (out.length >= n) break;\n  }\n  return out;\n};\nlet picks = pick(found, N);\n\n// 2) safety net: if the AI found (almost) nothing, score the transcript by speech patterns and loudness\nfunction heuristic() {\n  const target = (MIN + MAX) / 2, out = [];\n  for (let i = 0; i < segs.length; i++) {\n    let j = i; const st = segs[i].start;\n    while (j + 1 < segs.length && segs[j].end - st < target) j++;\n    const en = segs[j].end, dur = en - st;\n    if (dur < MIN * 0.7 || dur > MAX) continue;\n    const text = segs.slice(i, j + 1).map(s => s.text).join(\" \");\n    const words = text.toLowerCase().match(/[a-z']+/g) || [];\n    if (words.length < 12) continue;\n    const hooks = words.filter(w => HOOK.has(w)).length;\n    const punct = (text.match(/\\?/g) || []).length + 1.2 * (text.match(/!/g) || []).length;\n    const digits = (text.match(/\\d+/g) || []).length;\n    const score = Math.min(words.length / dur, 4) * 0.8 + Math.min(hooks, 6) * 0.7 + Math.min(punct, 5) * 0.5\n      + Math.min(digits, 3) * 0.3 + 1.2 * meanE(st, en) - (BAD_OPEN.test(segs[i].text.trim()) ? 2 : 0);\n    out.push({ start: st, end: en, i, j, score, source: \"auto\" });\n  }\n  return out;\n}\nconst need = Math.min(N, 2) - picks.length;\nif (need > 0) picks = picks.concat(pick(heuristic(), need, picks));\npicks.sort((a, b) => a.start - b.start);\n\n// 3) second AI pass per clip: title, on-screen hook, description, tags\nconst promptB = (excerpt) => `Write the title, on-screen hook and description for this YouTube Short.\nWrite in the same language as the transcript.${ctx}${focus ? `\\nChannel topics: ${focus}.` : \"\"}\n\nCLIP TRANSCRIPT:\n\"\"\"\n${excerpt}\n\"\"\"\n\nRULES\n- title: max 60 characters. Specific and curiosity-driven: lead with the most interesting concrete idea and use a number, a contrast or a question where it fits. Plain sentence case, no ALL CAPS, no hashtags, no quotation marks, at most one emoji (none is fine). It must be true to the clip. Avoid vague titles (\"Great advice\") and clickbait lies (\"You won't believe...\").\n- hook: the text shown on screen during the first 3 seconds. 3 to 7 words. A bold claim or a question that makes people keep watching. Different wording from the title. No emoji.\n- description: two short lines. Line 1 expands the title in one sentence. Line 2 says what the viewer will learn or feel. Max 250 characters in total. No hashtags here.\n- hashtags: 3 or 4 topical one-word hashtags in lowercase, without the # sign. Never use generic ones such as fyp, viral or shorts.\n- tags: 6 to 8 search keywords or short phrases people would type into YouTube.\n\nEXAMPLE OF THE STYLE (a different topic):\n{\"title\":\"Why your 10-person team ships slower than 3\",\"hook\":\"More people, slower team?\",\"description\":\"Adding engineers made one team slower. Here is the maths behind it.\\nLearn why communication overhead grows faster than headcount.\",\"hashtags\":[\"engineering\",\"startups\",\"productivity\"],\"tags\":[\"team size\",\"brooks law\",\"software teams\",\"engineering management\",\"productivity\"]}\n\nReturn only JSON: {\"title\":\"\",\"hook\":\"\",\"description\":\"\",\"hashtags\":[],\"tags\":[]}`;\n\nreturn picks.map(p => {\n  const excerpt = segs.slice(p.i, p.j + 1).map(s => s.text).join(\" \");\n  return { json: {\n    clip: { start: p.start, end: p.end, score: Number(p.score.toFixed(2)), source: p.source, excerpt },\n    body: {\n      model: MODEL, stream: false, think: false, format: \"json\",\n      options: { temperature: 0.6, num_ctx: 4096 },\n      messages: [{ role: \"system\", content: SYSTEM_B }, { role: \"user\", content: promptB(excerpt) }]\n    }\n  } };\n});"
       },
-      "name": "Pick best",
+      "name": "Rank & snap",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -127,15 +177,15 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://helper:8000/clip",
+        "url": "http://host.docker.internal:11434/api/chat",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({\n  path: $('Download').first().json.path,\n  start: $json.start,\n  end: $json.end,\n  layout: $('Video Form').first().json.layout || 'fit',\n  bg: 'blur',\n  bar: true,\n  cam: 'br',\n  cam_w: 0.25,\n  cam_h: 0.25,\n  hook: $json.title,\n  subs: true,\n  sub_y: ($('Video Form').first().json.layout || 'fit') === 'fit' ? 1400 : 1500\n}) }}",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
         "options": {
-          "timeout": 1800000
+          "timeout": 600000
         }
       },
-      "name": "Clip",
+      "name": "Write metadata",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -145,13 +195,44 @@
     },
     {
       "parameters": {
-        "jsCode": "const picks = $('Pick best').all();\nreturn $input.all().map((it, i) => ({\n  json: {\n    path: it.json.path,\n    title: picks[i].json.title,\n    description: picks[i].json.description\n  }\n}));"
+        "jsCode": "const form = $('Video Form').first().json;\nconst meta = $('Download').first().json;\nconst picks = $('Rank & snap').all();\nconst src = String(form['Video link'] || \"\").trim();\n\nconst tidy = (s) => String(s || \"\").replace(/[\"\u201c\u201d]/g, \"\").replace(/\\s+/g, \" \").trim();\nconst cut = (s, n) => {\n  if (s.length <= n) return s;\n  const t = s.slice(0, n).replace(/\\s+\\S*$/, \"\");\n  return (t || s.slice(0, n)).replace(/[,;:\\- ]+$/, \"\");\n};\nconst asList = (v) => Array.isArray(v) ? v.map(x => String(x || \"\")) : [];\n\nreturn $input.all().map((item, k) => {\n  const clip = picks[k].json.clip;\n  let r = {};\n  try { r = JSON.parse(item.json.message.content) || {}; } catch (e) { r = {}; }\n\n  const firstSentence = (clip.excerpt.match(/^(.+?[.?!])(\\s|$)/) || [])[1] || clip.excerpt;\n  let title = cut(tidy(r.title).replace(/[.!]+$/, \"\"), 70) || cut(tidy(firstSentence), 60);\n  let hook = tidy(r.hook).replace(/\\s*[.]+$/, \"\");\n  if (!hook || hook.split(\" \").length > 9) hook = tidy(title).split(\" \").slice(0, 6).join(\" \");\n\n  const tagsClean = asList(r.hashtags).map(h => h.toLowerCase().replace(/[^a-z0-9]/g, \"\")).filter(h => h && ![\"fyp\",\"viral\",\"shorts\",\"foryou\"].includes(h));\n  const hashtags = [...new Set(tagsClean)].slice(0, 4);\n  const ytTags = [...new Set(asList(r.tags).map(t => tidy(t).replace(/,/g, \"\")).filter(Boolean))].slice(0, 8);\n\n  const body = tidy(r.description).length > 10\n    ? String(r.description).split(/\\n+/).map(tidy).filter(Boolean).slice(0, 2).join(\"\\n\")\n    : cut(tidy(clip.excerpt), 200);\n  const credit = meta.uploader ? `Full video: ${src} (${meta.uploader})` : `Full video: ${src}`;\n  const description = `${body}\\n\\n${credit}\\n\\n${hashtags.map(h => \"#\" + h).join(\" \")} #Shorts`.replace(/\\n{3,}/g, \"\\n\\n\").trim();\n\n  return { json: { start: clip.start, end: clip.end, title, hook, description, tags: ytTags.join(\",\"), source: clip.source, score: clip.score } };\n});"
+      },
+      "name": "Merge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1850,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://helper:8000/clip",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  path: $('Download').first().json.path,\n  start: $json.start,\n  end: $json.end,\n  layout: $('Video Form').first().json['Layout'] || 'fit',\n  bg: 'blur',\n  cam: 'br',\n  cam_w: 0.25,\n  cam_h: 0.25,\n  bar: true,\n  hook: $json.hook,\n  subs: true,\n  words_path: $('Transcribe').first().json.words_path,\n  trim_silence: true,\n  max_gap: 0.6,\n  cta: ''\n}) }}",
+        "options": {
+          "timeout": 1800000
+        }
+      },
+      "name": "Clip",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2080,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const info = $('Merge').all();\nreturn $input.all().map((it, i) => ({\n  json: { path: it.json.path, title: info[i].json.title, description: info[i].json.description, tags: info[i].json.tags }\n}));"
       },
       "name": "Attach info",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1850,
+        2310,
         300
       ]
     },
@@ -165,7 +246,7 @@
       "type": "n8n-nodes-base.readWriteFile",
       "typeVersion": 1,
       "position": [
-        2080,
+        2540,
         300
       ]
     },
@@ -178,15 +259,17 @@
         "categoryId": "22",
         "binaryProperty": "data",
         "options": {
-          "description": "={{ $('Attach info').all()[$itemIndex].json.description }} #Shorts",
-          "privacyStatus": "private"
+          "description": "={{ $('Attach info').all()[$itemIndex].json.description }}",
+          "tags": "={{ $('Attach info').all()[$itemIndex].json.tags }}",
+          "privacyStatus": "={{ $('Video Form').first().json['Privacy'] || 'private' }}",
+          "selfDeclaredMadeForKids": false
         }
       },
       "name": "Upload to YouTube",
       "type": "n8n-nodes-base.youTube",
       "typeVersion": 1,
       "position": [
-        2310,
+        2770,
         300
       ]
     }
@@ -229,25 +312,47 @@
       "main": [
         [
           {
-            "node": "Ollama",
+            "node": "Find moments",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Ollama": {
+    "Find moments": {
       "main": [
         [
           {
-            "node": "Pick best",
+            "node": "Rank & snap",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Pick best": {
+    "Rank & snap": {
+      "main": [
+        [
+          {
+            "node": "Write metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write metadata": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
       "main": [
         [
           {

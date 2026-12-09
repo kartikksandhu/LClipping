@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import threading
@@ -9,11 +10,12 @@ from pydantic import BaseModel
 app = FastAPI()
 
 MODEL_NAME = os.getenv("WHISPER_MODEL", "small")  # tiny / base / small / medium
+BEAM = int(os.getenv("WHISPER_BEAM", "1"))        # 1 = fastest, 2-5 = slightly more accurate
 _model = None
 _lock = threading.Lock()
 
-LEAD_IN = 0.25  # seconds added before the AI's start (avoids cutting the first word)
-TAIL = 0.45  # seconds added after the AI's end (avoids cutting the last word)
+LEAD_IN = 0.25   # seconds added before the chosen start (don't cut the first word)
+TAIL = 0.45      # seconds added after the chosen end (don't cut the last word)
 
 
 def log(*a):
@@ -26,23 +28,16 @@ def get_model():
         if _model is None:
             from faster_whisper import WhisperModel
 
-            log(
-                f"[whisper] loading '{MODEL_NAME}' (first run downloads it, be patient)..."
-            )
+            log(f"[whisper] loading '{MODEL_NAME}' (first run downloads it)...")
             _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
             log("[whisper] model ready")
     return _model
 
 
 def run(cmd, label):
+    """Run a command, stream its output to the log, raise a readable error on failure."""
     log(f"[{label}] start")
-    p = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-    )
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     lines = []
     for line in p.stdout:
         line = line.rstrip()
@@ -51,9 +46,7 @@ def run(cmd, label):
             log(f"[{label}] {line}")
     p.wait()
     if p.returncode != 0:
-        raise HTTPException(
-            status_code=500, detail=f"{label} failed:\n" + "\n".join(lines[-15:])
-        )
+        raise HTTPException(status_code=500, detail=f"{label} failed:\n" + "\n".join(lines[-15:]))
     log(f"[{label}] done")
 
 
@@ -62,20 +55,35 @@ def need_file(path):
         raise HTTPException(status_code=400, detail=f"File not found: {path}")
 
 
-def transcribe_file(path, words=False, label="transcribe"):
-    segs, info = get_model().transcribe(
-        path, vad_filter=True, beam_size=1, word_timestamps=words
-    )
-    total = info.duration or 1
-    out, last = [], -10
-    for s in segs:
-        out.append(s)
-        pct = int(s.end / total * 100)
-        if pct >= last + 10:
-            last = pct
-            log(f"[{label}] {pct}% ({s.end:.0f}s of {total:.0f}s)")
-    log(f"[{label}] finished, {len(out)} segments")
-    return out
+def has_audio(path):
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace")
+    return "Audio:" in (p.stderr or "")
+
+
+def loudness(path):
+    """Loudness of every second of the video as a z-score (positive = louder than usual)."""
+    import numpy as np
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-ac", "1",
+           "-ar", "8000", "-f", "s16le", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    rms, buf, sec = [], b"", 16000
+    while True:
+        chunk = p.stdout.read(sec * 60)
+        if not chunk:
+            break
+        buf += chunk
+        n = len(buf) // sec
+        if n:
+            arr = np.frombuffer(buf[: n * sec], dtype=np.int16).astype(np.float32).reshape(n, -1)
+            rms.extend(np.sqrt((arr ** 2).mean(axis=1)).tolist())
+            buf = buf[n * sec:]
+    p.wait()
+    if not rms:
+        return []
+    a = np.array(rms)
+    z = (a - a.mean()) / (a.std() or 1.0)
+    return [round(float(x), 2) for x in z]
 
 
 class DL(BaseModel):
@@ -84,24 +92,31 @@ class DL(BaseModel):
 
 class TR(BaseModel):
     path: str
+    prompt: str = ""   # optional names / jargon to help Whisper spell them right
 
 
 class Clip(BaseModel):
     path: str
     start: float
     end: float
-    layout: str = "fit"  # "fit" = full video centred, "stack" = facecam + game, "center" = plain crop
-    bg: str = "blur"  # for "fit": "blur" = blurred copy of the video behind it, "black" = black bars
-    cam: str = "br"  # facecam corner: tl, tr, bl, br
+    layout: str = "fit"       # "fit" = full video centred, "stack" = facecam + game, "center" = plain crop
+    bg: str = "blur"          # for "fit": "blur" or "black"
+    cam: str = "br"           # facecam corner: tl, tr, bl, br
     cam_w: float = 0.25
     cam_h: float = 0.25
     cx: float = 0.5
-    hook: str = ""  # title shown during the first 3 seconds
+    hook: str = ""            # on-screen title for the first 3 seconds
     subs: bool = True
-    sub_y: int = 1400  # vertical position of subtitles (0 = top, 1920 = bottom)
+    sub_y: int = 0            # 0 = automatic for the layout
     words_per_line: int = 3
-    bar: bool = True  # thin progress bar at the top
+    bar: bool = True          # thin progress bar at the top
+    words_path: str = ""      # word timings saved by /transcribe (avoids re-transcribing every clip)
+    trim_silence: bool = True # cut dead air between sentences (jump-cut pacing)
+    max_gap: float = 0.6      # pauses longer than this (seconds) are cut
+    cta: str = ""             # optional text in the last 2 seconds, e.g. "Follow for more"
 
+
+# ---------------------------------------------------------------- subtitles
 
 def ts(t):
     t = max(t, 0)
@@ -127,7 +142,7 @@ def make_groups(words, n):
     return groups
 
 
-def make_ass(words, sub_y, hook, hook_y, n):
+def make_ass(words, sub_y, hook, hook_y, n, cta="", dur=0.0):
     head = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -138,6 +153,7 @@ WrapStyle: 0
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,Montserrat,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,9,3,5,40,40,0,1
 Style: Hook,Montserrat,58,&H00000000,&H00000000,&H0000D4FF,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,5,90,90,0,1
+Style: Cta,Montserrat,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,7,2,5,60,60,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -160,9 +176,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 txt = clean(x["word"])
                 if not txt:
                     continue
-                parts.append(
-                    "{\\c&H00FFFF&}" + txt + "{\\c&HFFFFFF&}" if j == i else txt
-                )
+                parts.append("{\\c&H00FFFF&}" + txt + "{\\c&HFFFFFF&}" if j == i else txt)
             if not parts:
                 continue
             pop = "\\fscx85\\fscy85\\t(0,90,\\fscx100\\fscy100)" if i == 0 else ""
@@ -170,195 +184,220 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f"Dialogue: 0,{ts(start)},{ts(end)},Sub,,0,0,0,,{{\\an5\\pos(540,{sub_y}){pop}}}"
                 + " ".join(parts)
             )
+    if cta and dur > 6:
+        c = cta.replace("{", "").replace("}", "").replace("\\", "").replace("\n", " ").strip()
+        lines.append(f"Dialogue: 1,{ts(dur - 2.3)},{ts(dur - 0.15)},Cta,,0,0,0,,"
+                     f"{{\\an5\\pos(540,1700)\\fad(250,250)}}{c}")
     return head + "\n".join(lines) + "\n"
 
 
-def build_filter(b, dur, ass):
-    """Returns (filtergraph, hook_y)."""
+# ---------------------------------------------------------------- silence trimming
+
+def keep_intervals(words, dur, max_gap=0.6, pad=0.12):
+    """Words (times relative to clip start) -> list of (a, b) pieces to keep; long pauses are cut out."""
+    cuts = []
+    for x, y in zip(words, words[1:]):
+        if y["start"] - x["end"] > max_gap:
+            cuts.append((x["end"] + pad, y["start"] - pad))
+    keep, t = [], 0.0
+    for c0, c1 in cuts:
+        keep.append((t, c0))
+        t = c1
+    keep.append((t, dur))
+    return [(a, b) for a, b in keep if b - a > 0.05]
+
+
+def remap(t, ivs):
+    """Time in the original clip -> time in the trimmed clip."""
+    acc = 0.0
+    for a, b in ivs:
+        if t < a:
+            return acc
+        if t <= b:
+            return acc + (t - a)
+        acc += b - a
+    return acc
+
+
+def pre_graph(ivs, audio):
+    """Cut the kept pieces and join them. Produces [vc] (and [ac] if there is audio)."""
+    n = len(ivs)
+    if n == 1:
+        return "[0:v]null[vc];" + ("[0:a]anull[ac];" if audio else "")
+    g = f"[0:v]split={n}" + "".join(f"[sv{i}]" for i in range(n)) + ";"
+    if audio:
+        g += f"[0:a]asplit={n}" + "".join(f"[sa{i}]" for i in range(n)) + ";"
+    for i, (a, b) in enumerate(ivs):
+        g += f"[sv{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[tv{i}];"
+        if audio:
+            g += f"[sa{i}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[ta{i}];"
+    g += "".join(f"[tv{i}]" + (f"[ta{i}]" if audio else "") for i in range(n))
+    g += f"concat=n={n}:v=1:a={1 if audio else 0}[vc]" + ("[ac];" if audio else ";")
+    return g
+
+
+# ---------------------------------------------------------------- layouts
+
+def build_layout(b, src="[vc]"):
+    """Vertical 1080x1920 layout. Returns (graph ending in [s], y position of the hook title)."""
     if b.layout == "stack":
         fx = 1 - b.cam_w if b.cam[1] == "r" else 0
         fy = 1 - b.cam_h if b.cam[0] == "b" else 0
-        fc = (
-            "[0:v]split=2[a][b];"
+        return (
+            f"{src}split=2[a][b];"
             f"[a]crop=iw*{b.cam_w}:ih*{b.cam_h}:iw*{fx}:ih*{fy},"
             "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[cam];"
             "[b]crop=ih*1080/1280:ih,scale=1080:1280[game];"
             "[cam][game]vstack[s];"
-        )
-        hook_y = 640
-    elif b.layout == "fit":
+        ), 640
+    if b.layout == "fit":
         if b.bg == "blur":
-            fc = (
-                "[0:v]split=2[bg][fg];"
+            return (
+                f"{src}split=2[bg][fg];"
                 "[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
                 "boxblur=6:2,scale=1080:1920,eq=brightness=-0.12[bgb];"
                 "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs];"
                 "[bgb][fgs]overlay=(W-w)/2:(H-h)/2[s];"
-            )
-        else:
-            fc = (
-                "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black[s];"
-            )
-        hook_y = 480
-    else:
-        fc = f"[0:v]crop=ih*9/16:ih:(iw-ih*9/16)*{b.cx}:0,scale=1080:1920[s];"
-        hook_y = 300
+            ), 480
+        return (
+            f"{src}scale=1080:1920:force_original_aspect_ratio=decrease,"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black[s];"
+        ), 480
+    return f"{src}crop=ih*9/16:ih:(iw-ih*9/16)*{b.cx}:0,scale=1080:1920[s];", 300
 
-    fade_out = max(dur - 0.3, 0)
-    post = (
-        f"setsar=1,subtitles={ass},fade=t=in:d=0.3,fade=t=out:st={fade_out:.2f}:d=0.3"
-    )
-    if b.bar:
-        fc += (
-            f"[s]{post}[v0];"
-            "color=c=0xFFD400:s=1080x12[bar];"
-            f"[v0][bar]overlay=x='-w+w*t/{dur:.2f}':y=0:shortest=1[v]"
-        )
-    else:
-        fc += f"[s]{post}[v]"
-    return fc, hook_y
 
+# ---------------------------------------------------------------- endpoints
 
 @app.get("/health")
 def health():
     return {"ok": True, "model": MODEL_NAME, "model_loaded": _model is not None}
 
 
+def video_info(url):
+    """Title and channel name (used to give the AI context and to credit the source)."""
+    try:
+        r = subprocess.run(["yt-dlp", "--no-playlist", "--skip-download", "--print", "%(title)s\t%(uploader)s", url],
+                           capture_output=True, text=True, timeout=60, errors="replace")
+        line = (r.stdout.strip().splitlines() or [""])[-1]
+        title, _, uploader = line.partition("\t")
+        up = uploader.strip()
+        return title.strip(), ("" if up == "NA" else up)
+    except Exception:
+        return "", ""
+
+
 @app.post("/download")
 def download(b: DL):
     out = f"/media/{uuid.uuid4().hex[:8]}.mp4"
-    run(
-        [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-progress",
-            "-f",
-            "bv*[height<=1080]+ba/b",
-            "--merge-output-format",
-            "mp4",
-            "--remux-video",
-            "mp4",
-            "-o",
-            out,
-            b.url,
-        ],
-        "download",
-    )
+    run(["yt-dlp", "--no-playlist", "--no-progress", "-f", "bv*[height<=1080]+ba/b",
+         "--merge-output-format", "mp4", "--remux-video", "mp4", "-o", out, b.url], "download")
     need_file(out)
-    return {"path": out}
+    title, uploader = video_info(b.url)
+    return {"path": out, "title": title, "uploader": uploader}
 
 
 @app.post("/transcribe")
 def transcribe(b: TR):
     need_file(b.path)
-    segs = transcribe_file(b.path, words=False, label="transcribe")
-    return {
-        "segments": [
-            {"start": round(s.start, 1), "end": round(s.end, 1), "text": s.text.strip()}
-            for s in segs
-        ]
-    }
+    segs_iter, info = get_model().transcribe(
+        b.path, vad_filter=True, vad_parameters={"min_silence_duration_ms": 500}, beam_size=BEAM,
+        word_timestamps=True, condition_on_previous_text=False, initial_prompt=(b.prompt.strip() or None))
+    total = info.duration or 1
+    segments, words, last = [], [], -10
+    for s in segs_iter:
+        segments.append({"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()})
+        for w in (s.words or []):
+            if w.start is not None and w.end is not None and w.word.strip():
+                words.append({"word": w.word, "start": round(w.start, 2), "end": round(w.end, 2)})
+        pct = int(s.end / total * 100)
+        if pct >= last + 10:
+            last = pct
+            log(f"[transcribe] {pct}% ({s.end:.0f}s of {total:.0f}s)")
+    log(f"[transcribe] finished, {len(segments)} segments, {len(words)} words")
+    words_path = b.path.rsplit(".", 1)[0] + ".words.json"
+    with open(words_path, "w", encoding="utf-8") as f:
+        json.dump(words, f)
+    energy = loudness(b.path)
+    return {"segments": segments, "words_path": words_path, "duration": round(total, 1),
+            "language": info.language, "energy": energy}
 
 
 @app.post("/clip")
 def clip(b: Clip):
     need_file(b.path)
     if b.end - b.start <= 1:
-        raise HTTPException(
-            status_code=400, detail=f"Bad times: start={b.start} end={b.end}"
-        )
+        raise HTTPException(status_code=400, detail=f"Bad times: start={b.start} end={b.end}")
     if b.cam not in ("tl", "tr", "bl", "br"):
         raise HTTPException(status_code=400, detail="cam must be tl, tr, bl or br")
 
-    s0 = max(b.start - LEAD_IN, 0)
+    s0 = max(b.start - LEAD_IN, 0.0)
     dur = (b.end + TAIL) - s0
-
-    base = b.path.replace(".mp4", f"_{int(b.start)}")
+    base = b.path.rsplit(".", 1)[0] + f"_{int(b.start)}"
     out, wav, ass = base + ".mp4", base + ".wav", base + ".ass"
+    audio = has_audio(b.path)
 
+    # 1) word timings inside this clip (relative to the clip start)
     words = []
-    if b.subs:
-        run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                f"{s0:.2f}",
-                "-t",
-                f"{dur:.2f}",
-                "-i",
-                b.path,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                wav,
-            ],
-            "clip-audio",
-        )
-        for s in transcribe_file(wav, words=True, label="clip-subs"):
-            for w in s.words or []:
-                if w.start is None or w.end is None or not w.word.strip():
-                    continue
-                words.append({"word": w.word, "start": w.start, "end": w.end})
+    if b.words_path and os.path.exists(b.words_path):
+        with open(b.words_path, encoding="utf-8") as f:
+            for w in json.load(f):
+                if w["start"] >= s0 - 0.01 and w["end"] <= s0 + dur + 0.01:
+                    words.append({"word": w["word"], "start": max(w["start"] - s0, 0.0), "end": max(w["end"] - s0, 0.05)})
+    elif b.subs and audio:
+        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{s0:.2f}", "-t", f"{dur:.2f}",
+             "-i", b.path, "-vn", "-ac", "1", "-ar", "16000", wav], "clip-audio")
+        segs, _ = get_model().transcribe(wav, word_timestamps=True, vad_filter=True, beam_size=BEAM)
+        for s in segs:
+            for w in (s.words or []):
+                if w.start is not None and w.end is not None and w.word.strip():
+                    words.append({"word": w.word, "start": w.start, "end": w.end})
 
-    fc, hook_y = build_filter(b, dur, ass)
+    # 2) cut dead air
+    ivs = [(0.0, dur)]
+    if b.trim_silence and len(words) > 5:
+        gap = max(b.max_gap, 0.3)
+        for _ in range(3):
+            ivs = keep_intervals(words, dur, gap)
+            if len(ivs) <= 40:
+                break
+            gap += 0.3
+        if sum(y - x for x, y in ivs) < 12:   # never trim a clip down to almost nothing
+            ivs = [(0.0, dur)]
+    dur_out = sum(y - x for x, y in ivs)
+    if len(ivs) > 1:
+        words = [{"word": w["word"], "start": remap(w["start"], ivs), "end": remap(w["end"], ivs)} for w in words]
+        log(f"[clip] trimmed {dur - dur_out:.1f}s of dead air in {len(ivs) - 1} places")
+
+    # 3) video graph: trim -> layout -> subtitles -> fades -> progress bar
+    layout, hook_y = build_layout(b)
+    sub_y = b.sub_y or (1400 if b.layout == "fit" else 1500)
     with open(ass, "w", encoding="utf-8") as f:
-        f.write(make_ass(words, b.sub_y, b.hook, hook_y, b.words_per_line))
+        f.write(make_ass(words if b.subs else [], sub_y, b.hook, hook_y, b.words_per_line, b.cta, dur_out))
+    fade_out = max(dur_out - 0.3, 0)
+    post = f"setsar=1,subtitles={ass},fade=t=in:d=0.3,fade=t=out:st={fade_out:.2f}:d=0.3"
+    if b.bar:
+        tail = (f"[s]{post}[v0];color=c=0xFFD400:s=1080x12[bar];"
+                f"[v0][bar]overlay=x='-w+w*t/{dur_out:.2f}':y=0:shortest=1[v]")
+    else:
+        tail = f"[s]{post}[v]"
+    fc = pre_graph(ivs, audio) + layout + tail
 
-    fade_out = max(dur - 0.3, 0)
-    af = f"loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st={fade_out:.2f}:d=0.3"
+    # 4) audio: gentle voice clean-up, level to the Shorts standard, fades
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{s0:.2f}", "-t", f"{dur:.2f}", "-i", b.path]
+    maps = ["-map", "[v]"]
+    if audio:
+        fc += (f";[ac]highpass=f=70,acompressor=threshold=0.125:ratio=3:attack=5:release=80,"
+               f"loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st={fade_out:.2f}:d=0.3[aout]")
+        maps += ["-map", "[aout]"]
+    cmd += ["-filter_complex", fc] + maps + ["-t", f"{dur_out:.2f}", "-r", "30", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
+    if audio:
+        cmd += ["-c:a", "aac", "-b:a", "160k"]
+    cmd += ["-movflags", "+faststart", out]
     try:
-        run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                f"{s0:.2f}",
-                "-t",
-                f"{dur:.2f}",
-                "-i",
-                b.path,
-                "-filter_complex",
-                fc,
-                "-map",
-                "[v]",
-                "-map",
-                "0:a?",
-                "-af",
-                af,
-                "-t",
-                f"{dur:.2f}",
-                "-r",
-                "30",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "20",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-movflags",
-                "+faststart",
-                out,
-            ],
-            "clip-render",
-        )
+        run(cmd, "clip-render")
     finally:
         for f in (wav, ass):
             if os.path.exists(f):
                 os.remove(f)
-    return {"path": out}
+    return {"path": out, "duration": round(dur_out, 1)}
