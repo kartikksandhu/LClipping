@@ -1,8 +1,8 @@
+import hashlib
 import json
 import os
 import subprocess
 import threading
-import uuid
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -113,7 +113,35 @@ class Clip(BaseModel):
     words_path: str = ""      # word timings saved by /transcribe (avoids re-transcribing every clip)
     trim_silence: bool = True # cut dead air between sentences (jump-cut pacing)
     max_gap: float = 0.6      # pauses longer than this (seconds) are cut
+    style: str = "classic"    # classic, hype, clean, neon, boxed
+    color: str = "none"       # none, vivid, cinematic, bw
+    punch_in: bool = False    # alternate zoom between cuts
     cta: str = ""             # optional text in the last 2 seconds, e.g. "Follow for more"
+
+
+# size, highlight (BGR), outline colour, outline width, border style, uppercase, bar colour
+STYLES = {
+    "classic": (84, "00FFFF", "&H00000000", 9, 1, True, "0xFFD400"),
+    "hype": (104, "66FF00", "&H00000000", 12, 1, True, "0x00FF66"),
+    "clean": (66, "66E0FF", "&H00000000", 4, 1, False, "0xFFFFFF"),
+    "neon": (88, "FF33FF", "&H00601030", 8, 1, True, "0xFF33FF"),
+    "boxed": (70, "00D4FF", "&H60000000", 14, 3, False, "0x00D4FF"),
+}
+COLORS = {"vivid": "eq=saturation=1.3:contrast=1.08,", "cinematic": "eq=saturation=0.85:contrast=1.12,vignette,",
+          "bw": "hue=s=0,eq=contrast=1.1,"}
+
+
+def punch_times(ivs, total):
+    """Windows (output time) to zoom in: switch at every cut, and at least every 7 s."""
+    marks, t = [0.0], 0.0
+    for a, b in ivs:
+        t += b - a
+        while t - marks[-1] > 7:
+            marks.append(marks[-1] + 5)
+        if t - marks[-1] >= 2:
+            marks.append(t)
+    marks.append(total)
+    return "+".join(f"between(t,{marks[i]:.2f},{marks[i + 1]:.2f})" for i in range(1, len(marks) - 1, 2))
 
 
 # ---------------------------------------------------------------- subtitles
@@ -123,8 +151,9 @@ def ts(t):
     return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
 
-def clean(w):
-    w = w.strip().upper().replace("{", "").replace("}", "").replace("\\", "")
+def clean(w, upper=True):
+    w = w.strip().upper() if upper else w.strip()
+    w = w.replace("{", "").replace("}", "").replace("\\", "")
     return w.replace(",", "").replace(".", "").replace(";", "").replace(":", "")
 
 
@@ -142,7 +171,8 @@ def make_groups(words, n):
     return groups
 
 
-def make_ass(words, sub_y, hook, hook_y, n, cta="", dur=0.0):
+def make_ass(words, sub_y, hook, hook_y, n, cta="", dur=0.0, style="classic"):
+    size, hi, oc, ow, bs, upper, _ = STYLES.get(style, STYLES["classic"])
     head = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -151,13 +181,15 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sub,Montserrat,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,9,3,5,40,40,0,1
+Style: Sub,Montserrat,@SIZE,&H00FFFFFF,&H00FFFFFF,@OC,&H80000000,-1,0,0,0,100,100,1,0,@BS,@OW,3,5,40,40,0,1
 Style: Hook,Montserrat,58,&H00000000,&H00000000,&H0000D4FF,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,5,90,90,0,1
 Style: Cta,Montserrat,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,7,2,5,60,60,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+    for k, v in (("@SIZE", size), ("@OC", oc), ("@BS", bs), ("@OW", ow)):
+        head = head.replace(k, str(v))
     lines = []
     if hook:
         h = hook.replace("{", "").replace("}", "").replace("\\", "")
@@ -173,10 +205,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             end = max(end, start + 0.08)
             parts = []
             for j, x in enumerate(group):
-                txt = clean(x["word"])
+                txt = clean(x["word"], upper)
                 if not txt:
                     continue
-                parts.append("{\\c&H00FFFF&}" + txt + "{\\c&HFFFFFF&}" if j == i else txt)
+                parts.append("{\\c&H" + hi + "&}" + txt + "{\\c&HFFFFFF&}" if j == i else txt)
             if not parts:
                 continue
             pop = "\\fscx85\\fscy85\\t(0,90,\\fscx100\\fscy100)" if i == 0 else ""
@@ -250,6 +282,14 @@ def build_layout(b, src="[vc]"):
             "[b]crop=ih*1080/1280:ih,scale=1080:1280[game];"
             "[cam][game]vstack[s];"
         ), 640
+    if b.layout == "zoom":
+        return (
+            f"{src}split=2[bg][fg];"
+            "[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+            "boxblur=6:2,scale=1080:1920,eq=brightness=-0.15[bgb];"
+            "[fg]scale=-2:1350,crop='min(iw,1080)':1350[fgs];"
+            "[bgb][fgs]overlay=(W-w)/2:(H-h)/2[s];"
+        ), 220
     if b.layout == "fit":
         if b.bg == "blur":
             return (
@@ -288,8 +328,9 @@ def video_info(url):
 
 @app.post("/download")
 def download(b: DL):
-    out = f"/media/{uuid.uuid4().hex[:8]}.mp4"
-    run(["yt-dlp", "--no-playlist", "--no-progress", "-f", "bv*[height<=1080]+ba/b",
+    out = f"/media/{hashlib.sha1(b.url.strip().encode()).hexdigest()[:10]}.mp4"
+    if not os.path.exists(out):
+        run(["yt-dlp", "--no-playlist", "--no-progress", "-f", "bv*[height<=1080]+ba/b",
          "--merge-output-format", "mp4", "--remux-video", "mp4", "-o", out, b.url], "download")
     need_file(out)
     title, uploader = video_info(b.url)
@@ -299,8 +340,20 @@ def download(b: DL):
 @app.post("/transcribe")
 def transcribe(b: TR):
     need_file(b.path)
-    segs_iter, info = get_model().transcribe(
-        b.path, vad_filter=True, vad_parameters={"min_silence_duration_ms": 500}, beam_size=BEAM,
+    cache, key = b.path + ".transcript.json", [MODEL_NAME, b.prompt.strip()]
+    if os.path.exists(cache):
+        with open(cache, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved["key"] == key and os.path.exists(saved["data"]["words_path"]):
+            log("[transcribe] using cached transcript")
+            return saved["data"]
+    model, extra = get_model(), {}
+    batch = int(os.getenv("WHISPER_BATCH", "4"))
+    if batch > 1:
+        from faster_whisper import BatchedInferencePipeline
+        model, extra = BatchedInferencePipeline(model=model), {"batch_size": batch, "without_timestamps": False}
+    segs_iter, info = model.transcribe(
+        b.path, **extra, vad_filter=True, vad_parameters={"min_silence_duration_ms": 500}, beam_size=BEAM,
         word_timestamps=True, condition_on_previous_text=False, initial_prompt=(b.prompt.strip() or None))
     total = info.duration or 1
     segments, words, last = [], [], -10
@@ -318,8 +371,11 @@ def transcribe(b: TR):
     with open(words_path, "w", encoding="utf-8") as f:
         json.dump(words, f)
     energy = loudness(b.path)
-    return {"segments": segments, "words_path": words_path, "duration": round(total, 1),
+    data = {"segments": segments, "words_path": words_path, "duration": round(total, 1),
             "language": info.language, "energy": energy}
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump({"key": key, "data": data}, f)
+    return data
 
 
 @app.post("/clip")
@@ -332,7 +388,7 @@ def clip(b: Clip):
 
     s0 = max(b.start - LEAD_IN, 0.0)
     dur = (b.end + TAIL) - s0
-    base = b.path.rsplit(".", 1)[0] + f"_{int(b.start)}"
+    base = b.path.rsplit(".", 1)[0] + f"_{int(b.start)}_{b.layout}_{b.style}"
     out, wav, ass = base + ".mp4", base + ".wav", base + ".ass"
     audio = has_audio(b.path)
 
@@ -371,15 +427,22 @@ def clip(b: Clip):
     # 3) video graph: trim -> layout -> subtitles -> fades -> progress bar
     layout, hook_y = build_layout(b)
     sub_y = b.sub_y or (1400 if b.layout == "fit" else 1500)
+    if b.punch_in:
+        times = punch_times(ivs, dur_out)
+        if times:
+            layout += ("[s]split[p0][p1];[p1]scale=1166:2074,crop=1080:1920[pz];"
+                       f"[p0][pz]overlay=enable='{times}'[sp];")
     with open(ass, "w", encoding="utf-8") as f:
-        f.write(make_ass(words if b.subs else [], sub_y, b.hook, hook_y, b.words_per_line, b.cta, dur_out))
+        f.write(make_ass(words if b.subs else [], sub_y, b.hook, hook_y, b.words_per_line, b.cta, dur_out, b.style))
     fade_out = max(dur_out - 0.3, 0)
-    post = f"setsar=1,subtitles={ass},fade=t=in:d=0.3,fade=t=out:st={fade_out:.2f}:d=0.3"
+    post = f"setsar=1,{COLORS.get(b.color, '')}subtitles={ass},fade=t=in:d=0.3,fade=t=out:st={fade_out:.2f}:d=0.3"
     if b.bar:
-        tail = (f"[s]{post}[v0];color=c=0xFFD400:s=1080x12[bar];"
+        tail = (f"[s]{post}[v0];color=c={STYLES.get(b.style, STYLES['classic'])[6]}:s=1080x12[bar];"
                 f"[v0][bar]overlay=x='-w+w*t/{dur_out:.2f}':y=0:shortest=1[v]")
     else:
         tail = f"[s]{post}[v]"
+    if "[sp]" in layout:
+        tail = tail.replace("[s]", "[sp]", 1)
     fc = pre_graph(ivs, audio) + layout + tail
 
     # 4) audio: gentle voice clean-up, level to the Shorts standard, fades
