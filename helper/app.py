@@ -1,4 +1,7 @@
 import hashlib
+import random
+import re
+import time
 import json
 import os
 import subprocess
@@ -116,6 +119,13 @@ class Clip(BaseModel):
     style: str = "classic"    # classic, hype, clean, neon, boxed
     color: str = "none"       # none, vivid, cinematic, bw
     punch_in: bool = False    # alternate zoom between cuts
+    emph_zoom: bool = False   # quick zoom on numbers and keywords
+    track: bool = False       # face-tracking crop for "center"
+    keywords: str = ""        # comma-separated words to highlight in captions
+    music: str = ""           # "" none, "auto" random from /media/music, or a file name
+    music_vol: float = 0.12
+    sfx: bool = False         # whoosh on zoom cuts
+    sfx_vol: float = 0.5
     cta: str = ""             # optional text in the last 2 seconds, e.g. "Follow for more"
 
 
@@ -131,17 +141,88 @@ COLORS = {"vivid": "eq=saturation=1.3:contrast=1.08,", "cinematic": "eq=saturati
           "bw": "hue=s=0,eq=contrast=1.1,"}
 
 
-def punch_times(ivs, total):
-    """Windows (output time) to zoom in: switch at every cut, and at least every 7 s."""
-    marks, t = [0.0], 0.0
-    for a, b in ivs:
-        t += b - a
-        while t - marks[-1] > 7:
-            marks.append(marks[-1] + 5)
-        if t - marks[-1] >= 2:
-            marks.append(t)
-    marks.append(total)
-    return "+".join(f"between(t,{marks[i]:.2f},{marks[i + 1]:.2f})" for i in range(1, len(marks) - 1, 2))
+def punch_times(ivs, total, extra=(), alt=True):
+    """Zoom windows in output time: alternate at cuts (and every 7 s), plus short zooms at `extra` times."""
+    wins = []
+    if alt:
+        marks, t = [0.0], 0.0
+        for a, b in ivs:
+            t += b - a
+            while t - marks[-1] > 7:
+                marks.append(marks[-1] + 5)
+            if t - marks[-1] >= 2:
+                marks.append(t)
+        marks.append(total)
+        wins = [(marks[i], marks[i + 1]) for i in range(1, len(marks) - 1, 2)]
+    wins += [(x, min(x + 0.9, total)) for x in extra]
+    wins.sort()
+    return "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in wins), [a for a, _ in wins]
+
+
+def cleanup():
+    """Delete old downloads and clips (MEDIA_KEEP_DAYS, default 7). The music folder is never touched."""
+    cutoff = time.time() - float(os.getenv("MEDIA_KEEP_DAYS", "7")) * 86400
+    for f in os.listdir("/media"):
+        fp = os.path.join("/media", f)
+        if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+            os.remove(fp)
+            log(f"[cleanup] removed {f}")
+
+
+def pick_music(name):
+    d = "/media/music"
+    if not name or not os.path.isdir(d):
+        return ""
+    files = sorted(f for f in os.listdir(d) if f.lower().endswith((".mp3", ".wav", ".m4a", ".ogg")))
+    if not files:
+        log("[clip] /media/music is empty")
+        return ""
+    if name == "auto":
+        return os.path.join(d, random.choice(files))
+    n = os.path.basename(name)
+    return os.path.join(d, n) if n in files else ""
+
+
+def scene_changes(path):
+    try:
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-an", "-i", path, "-vf",
+                            "fps=2,scale=160:-1,select='gt(scene,0.35)',showinfo", "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace")
+        return [round(float(m), 1) for m in re.findall(r"pts_time:([\d.]+)", p.stderr)]
+    except Exception:
+        return []
+
+
+def face_expr(path, s0, dur, ivs):
+    """ffmpeg crop-x expression that follows the main face (times remapped to the trimmed clip)."""
+    try:
+        import cv2
+        casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        cap, pts, t, step = cv2.VideoCapture(path), [], 0.0, max(1.0, dur / 50)
+        while t < dur:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (s0 + t) * 1000)
+            ok, fr = cap.read()
+            if ok:
+                h, w = fr.shape[:2]
+                g = cv2.cvtColor(cv2.resize(fr, (480, int(h * 480 / w))), cv2.COLOR_BGR2GRAY)
+                f = casc.detectMultiScale(g, 1.2, 5, minSize=(30, 30))
+                if len(f):
+                    x, _, fw, fh = max(f, key=lambda r: r[2] * r[3])
+                    pts.append((t, (x + fw / 2) / 480))
+            t += step
+        cap.release()
+    except Exception as e:
+        log(f"[track] failed: {e}")
+        return None
+    if len(pts) < 3:
+        return None
+    cs = [c for _, c in pts]
+    k = [(remap(pts[i][0], ivs), sum(cs[max(i - 2, 0):i + 3]) / len(cs[max(i - 2, 0):i + 3])) for i in range(len(pts))]
+    expr = f"{k[-1][1]:.3f}"
+    for (t0, c0), (t1, c1) in reversed(list(zip(k, k[1:]))):
+        if t1 > t0:
+            expr = f"if(lt(t,{t1:.2f}),{c0:.3f}+({c1 - c0:.3f})*(t-{t0:.2f})/{t1 - t0:.2f},{expr})"
+    return f"min(max(({expr})*iw-ow/2,0),iw-ow)"
 
 
 # ---------------------------------------------------------------- subtitles
@@ -155,6 +236,15 @@ def clean(w, upper=True):
     w = w.strip().upper() if upper else w.strip()
     w = w.replace("{", "").replace("}", "").replace("\\", "")
     return w.replace(",", "").replace(".", "").replace(";", "").replace(":", "")
+
+
+EMPH = {"never", "always", "secret", "mistake", "million", "billion", "free", "worst", "best", "stop",
+        "truth", "money", "wrong", "crazy", "insane", "biggest", "nobody"}
+
+
+def is_emph(word, extra=()):
+    t = re.sub(r"[^\w']", "", word.lower())
+    return any(c.isdigit() for c in t) or t in EMPH or t in extra
 
 
 def make_groups(words, n):
@@ -171,7 +261,7 @@ def make_groups(words, n):
     return groups
 
 
-def make_ass(words, sub_y, hook, hook_y, n, cta="", dur=0.0, style="classic"):
+def make_ass(words, sub_y, hook, hook_y, n, cta="", dur=0.0, style="classic", emph=()):
     size, hi, oc, ow, bs, upper, _ = STYLES.get(style, STYLES["classic"])
     head = """[Script Info]
 ScriptType: v4.00+
@@ -208,7 +298,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 txt = clean(x["word"], upper)
                 if not txt:
                     continue
-                parts.append("{\\c&H" + hi + "&}" + txt + "{\\c&HFFFFFF&}" if j == i else txt)
+                hot = is_emph(x["word"], emph)
+                parts.append("{\\c&H" + hi + "&}" + txt + "{\\c&HFFFFFF&}" if j == i else (
+                    "{\\c&H00A5FF&\\fscx112\\fscy112}" + txt + "{\\c&HFFFFFF&\\fscx100\\fscy100}" if hot else txt))
             if not parts:
                 continue
             pop = "\\fscx85\\fscy85\\t(0,90,\\fscx100\\fscy100)" if i == 0 else ""
@@ -270,7 +362,7 @@ def pre_graph(ivs, audio):
 
 # ---------------------------------------------------------------- layouts
 
-def build_layout(b, src="[vc]"):
+def build_layout(b, src="[vc]", trackx=None):
     """Vertical 1080x1920 layout. Returns (graph ending in [s], y position of the hook title)."""
     if b.layout == "stack":
         fx = 1 - b.cam_w if b.cam[1] == "r" else 0
@@ -303,7 +395,8 @@ def build_layout(b, src="[vc]"):
             f"{src}scale=1080:1920:force_original_aspect_ratio=decrease,"
             "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black[s];"
         ), 480
-    return f"{src}crop=ih*9/16:ih:(iw-ih*9/16)*{b.cx}:0,scale=1080:1920[s];", 300
+    x = f"'{trackx}'" if trackx else f"(iw-ih*9/16)*{b.cx}"
+    return f"{src}crop=ih*9/16:ih:{x}:0,scale=1080:1920[s];", 300
 
 
 # ---------------------------------------------------------------- endpoints
@@ -328,6 +421,7 @@ def video_info(url):
 
 @app.post("/download")
 def download(b: DL):
+    cleanup()
     out = f"/media/{hashlib.sha1(b.url.strip().encode()).hexdigest()[:10]}.mp4"
     if not os.path.exists(out):
         run(["yt-dlp", "--no-playlist", "--no-progress", "-f", "bv*[height<=1080]+ba/b",
@@ -340,7 +434,7 @@ def download(b: DL):
 @app.post("/transcribe")
 def transcribe(b: TR):
     need_file(b.path)
-    cache, key = b.path + ".transcript.json", [MODEL_NAME, b.prompt.strip()]
+    cache, key = b.path + ".transcript.json", [MODEL_NAME, b.prompt.strip(), "v3"]
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as f:
             saved = json.load(f)
@@ -372,7 +466,7 @@ def transcribe(b: TR):
         json.dump(words, f)
     energy = loudness(b.path)
     data = {"segments": segments, "words_path": words_path, "duration": round(total, 1),
-            "language": info.language, "energy": energy}
+            "language": info.language, "energy": energy, "scenes": scene_changes(b.path)}
     with open(cache, "w", encoding="utf-8") as f:
         json.dump({"key": key, "data": data}, f)
     return data
@@ -425,15 +519,23 @@ def clip(b: Clip):
         log(f"[clip] trimmed {dur - dur_out:.1f}s of dead air in {len(ivs) - 1} places")
 
     # 3) video graph: trim -> layout -> subtitles -> fades -> progress bar
-    layout, hook_y = build_layout(b)
+    emph = {k.strip().lower() for k in b.keywords.split(",") if k.strip()}
+    trackx = face_expr(b.path, s0, dur, ivs) if (b.track and b.layout == "center") else None
+    layout, hook_y = build_layout(b, trackx=trackx)
     sub_y = b.sub_y or (1400 if b.layout == "fit" else 1500)
-    if b.punch_in:
-        times = punch_times(ivs, dur_out)
+    switches = []
+    if b.punch_in or b.emph_zoom:
+        ex, last = [], -9
+        for w in (words if b.emph_zoom else []):
+            if is_emph(w["word"], emph) and w["start"] - last > 4:
+                ex.append(w["start"])
+                last = w["start"]
+        times, switches = punch_times(ivs, dur_out, ex, b.punch_in)
         if times:
             layout += ("[s]split[p0][p1];[p1]scale=1166:2074,crop=1080:1920[pz];"
                        f"[p0][pz]overlay=enable='{times}'[sp];")
     with open(ass, "w", encoding="utf-8") as f:
-        f.write(make_ass(words if b.subs else [], sub_y, b.hook, hook_y, b.words_per_line, b.cta, dur_out, b.style))
+        f.write(make_ass(words if b.subs else [], sub_y, b.hook, hook_y, b.words_per_line, b.cta, dur_out, b.style, emph))
     fade_out = max(dur_out - 0.3, 0)
     post = f"setsar=1,{COLORS.get(b.color, '')}subtitles={ass},fade=t=in:d=0.3,fade=t=out:st={fade_out:.2f}:d=0.3"
     if b.bar:
@@ -448,11 +550,27 @@ def clip(b: Clip):
     # 4) audio: gentle voice clean-up, level to the Shorts standard, fades
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{s0:.2f}", "-t", f"{dur:.2f}", "-i", b.path]
     maps = ["-map", "[v]"]
+    music_in = []
     if audio:
-        fc += (f";[ac]highpass=f=70,acompressor=threshold=0.125:ratio=3:attack=5:release=80,"
-               f"loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st={fade_out:.2f}:d=0.3[aout]")
+        fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+        fc += f";[ac]highpass=f=70,acompressor=threshold=0.125:ratio=3:attack=5:release=80,{fmt}[va]"
+        ins = "[va]"
+        mp = pick_music(b.music)
+        if mp:
+            music_in = ["-stream_loop", "-1", "-i", mp]
+            fc += (f";[1:a]{fmt},atrim=duration={dur_out:.2f},volume={b.music_vol},"
+                   f"afade=t=in:d=1,afade=t=out:st={max(dur_out - 1.5, 0):.2f}:d=1.2[mu]")
+            ins += "[mu]"
+        for k, t in enumerate(switches[:12] if b.sfx else []):
+            ms = int(t * 1000)
+            fc += (f";anoisesrc=d=0.4:c=pink:r=48000:a=0.6,bandpass=f=2000:w=1800,afade=t=in:d=0.2,"
+                   f"afade=t=out:st=0.2:d=0.2,volume={b.sfx_vol},adelay={ms},{fmt}[fx{k}]")
+            ins += f"[fx{k}]"
+        n = ins.count("[")
+        fc += (f";{ins}amix=inputs={n}:duration=first:normalize=0[mix]" if n > 1 else ";[va]anull[mix]")
+        fc += f";[mix]loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st={fade_out:.2f}:d=0.3[aout]"
         maps += ["-map", "[aout]"]
-    cmd += ["-filter_complex", fc] + maps + ["-t", f"{dur_out:.2f}", "-r", "30", "-pix_fmt", "yuv420p",
+    cmd += music_in + ["-filter_complex", fc] + maps + ["-t", f"{dur_out:.2f}", "-r", "30", "-pix_fmt", "yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "160k"]

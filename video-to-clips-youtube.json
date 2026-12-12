@@ -209,7 +209,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const cfg = $('Edit style').first().json;\nconst MODEL = cfg.model, MIN = cfg.min_seconds, MAX = cfg.max_seconds;\nconst form = $('Video Form').first().json;\nconst meta = $('Download').first().json;\nconst tr = $('Transcribe').first().json;\nconst segs = tr.segments || [];\nconst focus = String(form['Topic focus (optional)'] || '').trim();\nconst ctx = meta.title ? `\\nVideo title: \"${meta.title}\"${meta.uploader ? \" by \" + meta.uploader : \"\"}.` : \"\";\n\nconst N = Math.max(1, Math.min(8, parseInt(form['Max clips']) || 3));\nconst energy = tr.energy || [];\n\nconst SYSTEM_B = \"You write YouTube Shorts titles and descriptions that earn clicks honestly. Respond with JSON only.\";\nconst BAD_OPEN = /^(hi|hello|hey|welcome|good (morning|evening|afternoon)|so,? (today|in this)|in this video|thanks for|thank you for|don't forget|like and|subscribe|um+|uh+)\\b/i;\nconst HOOK = new Set([\"secret\",\"never\",\"always\",\"biggest\",\"worst\",\"best\",\"crazy\",\"insane\",\"mistake\",\"mistakes\",\"truth\",\"nobody\",\"everyone\",\"actually\",\"wrong\",\"stop\",\"why\",\"how\",\"learn\",\"changed\",\"million\",\"billion\",\"free\",\"easy\",\"hard\",\"problem\",\"reason\",\"lesson\",\"wait\",\"wow\",\"unbelievable\",\"shocking\",\"honestly\",\"literally\",\"imagine\",\"fail\",\"failed\",\"win\",\"won\"]);\n\nconst meanE = (a, b) => {\n  if (!energy.length) return 0;\n  const i = Math.max(0, Math.floor(a)), j = Math.min(energy.length, Math.floor(b) + 1);\n  if (j <= i) return 0;\n  let s = 0; for (let k = i; k < j; k++) s += energy[k];\n  return s / (j - i);\n};\nconst nearest = (key, val) => {\n  let bi = 0, bd = Infinity;\n  for (let k = 0; k < segs.length; k++) { const d = Math.abs(segs[k][key] - val); if (d < bd) { bd = d; bi = k; } }\n  return bi;\n};\nconst endsSentence = t => /[.?!\u2026][\"')\\]]?\\s*$/.test(String(t || \"\").trim());\nconst overlap = (a, b) => a.start < b.end && a.end > b.start;\n\n// Snap the AI's rough times to real sentence boundaries from the transcript\nfunction snap(s, e) {\n  if (!segs.length) return null;\n  const i = nearest(\"start\", s);\n  let j = Math.max(nearest(\"end\", e), i);\n  const start = segs[i].start;\n  while (segs[j].end - start < MIN && j + 1 < segs.length) j++;\n  while (segs[j].end - start > MAX && j > i) j--;\n  for (let x = 0; x < 2 && !endsSentence(segs[j].text) && j + 1 < segs.length && segs[j + 1].end - start <= MAX; x++) j++;\n  const end = segs[j].end, dur = end - start;\n  if (dur < MIN * 0.7 || dur > MAX * 1.08) return null;\n  return { start, end, i, j };\n}\n\n// 1) clips suggested by the AI\nconst found = [];\nfor (const item of $input.all()) {\n  let r; try { r = JSON.parse(item.json.message.content); } catch (e) { continue; }\n  for (const c of (r && Array.isArray(r.clips) ? r.clips : [])) {\n    const first = segs[c.first_line], last = segs[c.last_line];\n    if (!first || !last) continue;\n    const s = first.start, e = last.end;\n    const ai = 0.4 * c.hook + 0.25 * c.payoff + 0.2 * c.standalone + 0.15 * c.emotion;\n    if (!isFinite(s) || !isFinite(e) || e <= s || !isFinite(ai) || ai < cfg.min_score) continue;\n    const sn = snap(s, e);\n    if (!sn) continue;\n    let score = ai + 0.5 * meanE(sn.start, sn.end);\n    if (BAD_OPEN.test(segs[sn.i].text.trim())) score -= 2;\n    if (endsSentence(segs[sn.j].text)) score += 0.3;\n    found.push({ ...sn, score, source: \"ai\" });\n  }\n}\nconst pick = (cands, n, already = []) => {\n  const out = [];\n  for (const c of [...cands].sort((a, b) => b.score - a.score)) {\n    if ([...already, ...out].some(p => overlap(c, p))) continue;\n    out.push(c);\n    if (out.length >= n) break;\n  }\n  return out;\n};\nlet picks = pick(found, N);\n\n// 2) safety net: if the AI found (almost) nothing, score the transcript by speech patterns and loudness\nfunction heuristic() {\n  const target = (MIN + MAX) / 2, out = [];\n  for (let i = 0; i < segs.length; i++) {\n    let j = i; const st = segs[i].start;\n    while (j + 1 < segs.length && segs[j].end - st < target) j++;\n    const en = segs[j].end, dur = en - st;\n    if (dur < MIN * 0.7 || dur > MAX) continue;\n    const text = segs.slice(i, j + 1).map(s => s.text).join(\" \");\n    const words = text.toLowerCase().match(/[a-z']+/g) || [];\n    if (words.length < 12) continue;\n    const hooks = words.filter(w => HOOK.has(w)).length;\n    const punct = (text.match(/\\?/g) || []).length + 1.2 * (text.match(/!/g) || []).length;\n    const digits = (text.match(/\\d+/g) || []).length;\n    const score = Math.min(words.length / dur, 4) * 0.8 + Math.min(hooks, 6) * 0.7 + Math.min(punct, 5) * 0.5\n      + Math.min(digits, 3) * 0.3 + 1.2 * meanE(st, en) - (BAD_OPEN.test(segs[i].text.trim()) ? 2 : 0);\n    out.push({ start: st, end: en, i, j, score, source: \"auto\" });\n  }\n  return out;\n}\nconst need = Math.min(N, 2) - picks.length;\nif (need > 0) picks = picks.concat(pick(heuristic(), need, picks));\npicks.sort((a, b) => a.start - b.start);\n\n// 3) second AI pass per clip: title, on-screen hook, description, tags\nconst promptB = (excerpt) => `Write the title, on-screen hook and description for this YouTube Short.\nWrite in the same language as the transcript.${ctx}${focus ? `\\nChannel topics: ${focus}.` : \"\"}\n\nCLIP TRANSCRIPT:\n\"\"\"\n${excerpt}\n\"\"\"\n\nRULES\n- title: max 60 characters. Specific and curiosity-driven: lead with the most interesting concrete idea and use a number, a contrast or a question where it fits. Plain sentence case, no ALL CAPS, no hashtags, no quotation marks, at most one emoji (none is fine). It must be true to the clip. Avoid vague titles (\"Great advice\") and clickbait lies (\"You won't believe...\").\n- hook: the text shown on screen during the first 3 seconds. 3 to 7 words. A bold claim or a question that makes people keep watching. Different wording from the title. No emoji.\n- description: two short lines. Line 1 expands the title in one sentence. Line 2 says what the viewer will learn or feel. Max 250 characters in total. No hashtags here.\n- hashtags: 3 or 4 topical one-word hashtags in lowercase, without the # sign. Never use generic ones such as fyp, viral or shorts.\n- tags: 6 to 8 search keywords or short phrases people would type into YouTube.\n\nEXAMPLE OF THE STYLE (a different topic):\n{\"title\":\"Why your 10-person team ships slower than 3\",\"hook\":\"More people, slower team?\",\"description\":\"Adding engineers made one team slower. Here is the maths behind it.\\nLearn why communication overhead grows faster than headcount.\",\"hashtags\":[\"engineering\",\"startups\",\"productivity\"],\"tags\":[\"team size\",\"brooks law\",\"software teams\",\"engineering management\",\"productivity\"]}\n\nReturn only JSON: {\"title\":\"\",\"hook\":\"\",\"description\":\"\",\"hashtags\":[],\"tags\":[]}`;\n\nreturn picks.map(p => {\n  const excerpt = segs.slice(p.i, p.j + 1).map(s => s.text).join(\" \");\n  return { json: {\n    clip: { start: p.start, end: p.end, score: Number(p.score.toFixed(2)), source: p.source, excerpt },\n    body: {\n      model: MODEL, stream: false, think: false, format: \"json\",\n      options: { temperature: 0.6, num_ctx: 8192 },\n      messages: [{ role: \"system\", content: SYSTEM_B }, { role: \"user\", content: promptB(excerpt) }]\n    }\n  } };\n});"
+        "jsCode": "const cfg = $('Edit style').first().json;\nconst MODEL = cfg.model, MIN = cfg.min_seconds, MAX = cfg.max_seconds;\nconst form = $('Video Form').first().json;\nconst meta = $('Download').first().json;\nconst tr = $('Transcribe').first().json;\nconst segs = tr.segments || [];\nconst focus = String(form['Topic focus (optional)'] || '').trim();\nconst ctx = meta.title ? `\\nVideo title: \"${meta.title}\"${meta.uploader ? \" by \" + meta.uploader : \"\"}.` : \"\";\n\nconst N = Math.max(1, Math.min(8, parseInt(form['Max clips']) || 3));\nconst energy = tr.energy || [];\n\nconst SYSTEM_B = \"You write YouTube Shorts titles and descriptions that earn clicks honestly. Respond with JSON only.\";\nconst BAD_OPEN = /^(hi|hello|hey|welcome|good (morning|evening|afternoon)|so,? (today|in this)|in this video|thanks for|thank you for|don't forget|like and|subscribe|um+|uh+)\\b/i;\nconst HOOK = new Set([\"secret\",\"never\",\"always\",\"biggest\",\"worst\",\"best\",\"crazy\",\"insane\",\"mistake\",\"mistakes\",\"truth\",\"nobody\",\"everyone\",\"actually\",\"wrong\",\"stop\",\"why\",\"how\",\"learn\",\"changed\",\"million\",\"billion\",\"free\",\"easy\",\"hard\",\"problem\",\"reason\",\"lesson\",\"wait\",\"wow\",\"unbelievable\",\"shocking\",\"honestly\",\"literally\",\"imagine\",\"fail\",\"failed\",\"win\",\"won\"]);\n\nconst meanE = (a, b) => {\n  if (!energy.length) return 0;\n  const i = Math.max(0, Math.floor(a)), j = Math.min(energy.length, Math.floor(b) + 1);\n  if (j <= i) return 0;\n  let s = 0; for (let k = i; k < j; k++) s += energy[k];\n  return s / (j - i);\n};\nconst nearest = (key, val) => {\n  let bi = 0, bd = Infinity;\n  for (let k = 0; k < segs.length; k++) { const d = Math.abs(segs[k][key] - val); if (d < bd) { bd = d; bi = k; } }\n  return bi;\n};\nconst endsSentence = t => /[.?!\u2026][\"')\\]]?\\s*$/.test(String(t || \"\").trim());\nconst overlap = (a, b) => a.start < b.end && a.end > b.start;\n\n// Snap the AI's rough times to real sentence boundaries from the transcript\nfunction snap(s, e) {\n  if (!segs.length) return null;\n  const i = nearest(\"start\", s);\n  let j = Math.max(nearest(\"end\", e), i);\n  const start = segs[i].start;\n  while (segs[j].end - start < MIN && j + 1 < segs.length) j++;\n  while (segs[j].end - start > MAX && j > i) j--;\n  for (let x = 0; x < 2 && !endsSentence(segs[j].text) && j + 1 < segs.length && segs[j + 1].end - start <= MAX; x++) j++;\n  const end = segs[j].end, dur = end - start;\n  if (dur < MIN * 0.7 || dur > MAX * 1.08) return null;\n  return { start, end, i, j };\n}\n\nconst scenes = tr.scenes || [];\nconst bonus = (a, b) => {   // scene cuts and loud peaks make a moment more watchable\n  let pk = -9; for (let k = Math.floor(a); k < Math.min(energy.length, Math.ceil(b)); k++) pk = Math.max(pk, energy[k]);\n  return Math.min(scenes.filter(t => t >= a && t <= b).length, 6) * 0.1 + Math.max(0, Math.min(pk - 1.5, 2)) * 0.3;\n};\n// 1) clips suggested by the AI\nconst found = [];\nfor (const item of $input.all()) {\n  let r; try { r = JSON.parse(item.json.message.content); } catch (e) { continue; }\n  for (const c of (r && Array.isArray(r.clips) ? r.clips : [])) {\n    const first = segs[c.first_line], last = segs[c.last_line];\n    if (!first || !last) continue;\n    const s = first.start, e = last.end;\n    const ai = 0.4 * c.hook + 0.25 * c.payoff + 0.2 * c.standalone + 0.15 * c.emotion;\n    if (!isFinite(s) || !isFinite(e) || e <= s || !isFinite(ai) || ai < cfg.min_score) continue;\n    const sn = snap(s, e);\n    if (!sn) continue;\n    let score = ai + 0.5 * meanE(sn.start, sn.end) + bonus(sn.start, sn.end);\n    if (BAD_OPEN.test(segs[sn.i].text.trim())) score -= 2;\n    if (endsSentence(segs[sn.j].text)) score += 0.3;\n    found.push({ ...sn, score, source: \"ai\" });\n  }\n}\nconst pick = (cands, n, already = []) => {\n  const out = [];\n  for (const c of [...cands].sort((a, b) => b.score - a.score)) {\n    if ([...already, ...out].some(p => overlap(c, p))) continue;\n    out.push(c);\n    if (out.length >= n) break;\n  }\n  return out;\n};\nlet picks = pick(found, N);\n\n// 2) safety net: if the AI found (almost) nothing, score the transcript by speech patterns and loudness\nfunction heuristic() {\n  const target = (MIN + MAX) / 2, out = [];\n  for (let i = 0; i < segs.length; i++) {\n    let j = i; const st = segs[i].start;\n    while (j + 1 < segs.length && segs[j].end - st < target) j++;\n    const en = segs[j].end, dur = en - st;\n    if (dur < MIN * 0.7 || dur > MAX) continue;\n    const text = segs.slice(i, j + 1).map(s => s.text).join(\" \");\n    const words = text.toLowerCase().match(/[a-z']+/g) || [];\n    if (words.length < 12) continue;\n    const hooks = words.filter(w => HOOK.has(w)).length;\n    const punct = (text.match(/\\?/g) || []).length + 1.2 * (text.match(/!/g) || []).length;\n    const digits = (text.match(/\\d+/g) || []).length;\n    const score = Math.min(words.length / dur, 4) * 0.8 + Math.min(hooks, 6) * 0.7 + Math.min(punct, 5) * 0.5\n      + Math.min(digits, 3) * 0.3 + 1.2 * meanE(st, en) - (BAD_OPEN.test(segs[i].text.trim()) ? 2 : 0);\n    out.push({ start: st, end: en, i, j, score, source: \"auto\" });\n  }\n  return out;\n}\nconst need = Math.min(N, 2) - picks.length;\nif (need > 0) picks = picks.concat(pick(heuristic(), need, picks));\npicks.sort((a, b) => a.start - b.start);\n\n// 3) second AI pass per clip: title, on-screen hook, description, tags\nconst promptB = (excerpt) => `Write the title, on-screen hook and description for this YouTube Short.\nWrite in the same language as the transcript.${ctx}${focus ? `\\nChannel topics: ${focus}.` : \"\"}\n\nCLIP TRANSCRIPT:\n\"\"\"\n${excerpt}\n\"\"\"\n\nRULES\n- title: max 60 characters. Specific and curiosity-driven: lead with the most interesting concrete idea and use a number, a contrast or a question where it fits. Plain sentence case, no ALL CAPS, no hashtags, no quotation marks, at most one emoji (none is fine). It must be true to the clip. Avoid vague titles (\"Great advice\") and clickbait lies (\"You won't believe...\").\n- hook: the text shown on screen during the first 3 seconds. 3 to 7 words. A bold claim or a question that makes people keep watching. Different wording from the title. No emoji.\n- description: two short lines. Line 1 expands the title in one sentence. Line 2 says what the viewer will learn or feel. Max 250 characters in total. No hashtags here.\n- hashtags: 3 or 4 topical one-word hashtags in lowercase, without the # sign. Never use generic ones such as fyp, viral or shorts.\n- tags: 6 to 8 search keywords or short phrases people would type into YouTube.\n\nEXAMPLE OF THE STYLE (a different topic):\n{\"title\":\"Why your 10-person team ships slower than 3\",\"hook\":\"More people, slower team?\",\"description\":\"Adding engineers made one team slower. Here is the maths behind it.\\nLearn why communication overhead grows faster than headcount.\",\"hashtags\":[\"engineering\",\"startups\",\"productivity\"],\"tags\":[\"team size\",\"brooks law\",\"software teams\",\"engineering management\",\"productivity\"]}\n\nReturn only JSON: {\"title\":\"\",\"hook\":\"\",\"description\":\"\",\"hashtags\":[],\"tags\":[]}`;\n\nreturn picks.map(p => {\n  const excerpt = segs.slice(p.i, p.j + 1).map(s => s.text).join(\" \");\n  return { json: {\n    clip: { start: p.start, end: p.end, score: Number(p.score.toFixed(2)), source: p.source, excerpt },\n    body: {\n      model: MODEL, stream: false, think: false, format: \"json\",\n      options: { temperature: 0.6, num_ctx: 8192 },\n      messages: [{ role: \"system\", content: SYSTEM_B }, { role: \"user\", content: promptB(excerpt) }]\n    }\n  } };\n});"
       },
       "name": "Rank & snap",
       "type": "n8n-nodes-base.code",
@@ -291,7 +291,7 @@
       "type": "n8n-nodes-base.readWriteFile",
       "typeVersion": 1,
       "position": [
-        3000,
+        3920,
         300
       ]
     },
@@ -299,22 +299,23 @@
       "parameters": {
         "resource": "video",
         "operation": "upload",
-        "title": "={{ $('Attach info').all()[$itemIndex].json.title }}",
+        "title": "={{ $('Apply skips').all()[$itemIndex].json.title }}",
         "regionCode": "NL",
         "categoryId": "22",
         "binaryProperty": "data",
         "options": {
-          "description": "={{ $('Attach info').all()[$itemIndex].json.description }}",
-          "tags": "={{ $('Attach info').all()[$itemIndex].json.tags }}",
-          "privacyStatus": "={{ $('Video Form').first().json['Privacy'] || 'private' }}",
-          "selfDeclaredMadeForKids": false
+          "description": "={{ $('Apply skips').all()[$itemIndex].json.description }}",
+          "tags": "={{ $('Apply skips').all()[$itemIndex].json.tags }}",
+          "privacyStatus": "={{ $('Apply skips').all()[$itemIndex].json.publishAt ? 'private' : ($('Video Form').first().json['Privacy'] || 'private') }}",
+          "selfDeclaredMadeForKids": false,
+          "publishAt": "={{ $('Apply skips').all()[$itemIndex].json.publishAt || undefined }}"
         }
       },
       "name": "Upload to YouTube",
       "type": "n8n-nodes-base.youTube",
       "typeVersion": 1,
       "position": [
-        3230,
+        4150,
         300
       ]
     },
@@ -328,7 +329,7 @@
       ],
       "parameters": {
         "mode": "raw",
-        "jsonOutput": "{\n  \"model\": \"qwen3.5:4b\",\n  \"min_seconds\": 20,\n  \"max_seconds\": 58,\n  \"min_score\": 6.5,\n  \"cam\": \"br\",\n  \"cam_w\": 0.25,\n  \"cam_h\": 0.25,\n  \"bg\": \"blur\",\n  \"cta\": \"\",\n  \"overrides\": {}\n}",
+        "jsonOutput": "{\n  \"model\": \"qwen3.5:4b\",\n  \"min_seconds\": 20,\n  \"max_seconds\": 58,\n  \"min_score\": 6.5,\n  \"cam\": \"br\",\n  \"cam_w\": 0.25,\n  \"cam_h\": 0.25,\n  \"bg\": \"blur\",\n  \"cta\": \"\",\n  \"track\": true,\n  \"keywords\": \"\",\n  \"emph_zoom\": false,\n  \"music\": \"\",\n  \"music_vol\": 0.12,\n  \"sfx\": false,\n  \"review\": false,\n  \"schedule_gap_hours\": 0,\n  \"first_publish_in_hours\": 1,\n  \"overrides\": {}\n}",
         "options": {}
       }
     },
@@ -341,7 +342,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const f = $('Video Form').first().json;\nconst s = $input.first().json;\n// Edit these presets, or set single values in Settings > overrides\nconst P = {\n  hype:      { style: 'hype',    color: 'vivid',     punch_in: true,  words_per_line: 2, max_gap: 0.4, bar: true },\n  classic:   { style: 'classic', color: 'none',      punch_in: false, words_per_line: 3, max_gap: 0.6, bar: true },\n  clean:     { style: 'clean',   color: 'none',      punch_in: false, words_per_line: 4, max_gap: 0.7, bar: false },\n  neon:      { style: 'neon',    color: 'vivid',     punch_in: true,  words_per_line: 2, max_gap: 0.5, bar: true },\n  cinematic: { style: 'clean',   color: 'cinematic', punch_in: false, words_per_line: 4, max_gap: 0.9, bar: false },\n  podcast:   { style: 'boxed',   color: 'none',      punch_in: true,  words_per_line: 3, max_gap: 0.6, bar: true }\n};\nconst render = { ...(P[f['Editing style']] || P.classic), layout: f['Layout'] || 'fit', bg: s.bg,\n  cam: s.cam, cam_w: s.cam_w, cam_h: s.cam_h, cta: s.cta, subs: true, trim_silence: true, ...(s.overrides || {}) };\nreturn [{ json: { ...s, upload: f['Upload to YouTube?'] !== 'no', render } }];"
+        "jsCode": "const f = $('Video Form').first().json;\nconst s = $input.first().json;\n// Edit these presets, or set single values in Settings > overrides\nconst P = {\n  hype:      { style: 'hype',    color: 'vivid',     punch_in: true,  words_per_line: 2, max_gap: 0.4, bar: true, sfx: true, emph_zoom: true },\n  classic:   { style: 'classic', color: 'none',      punch_in: false, words_per_line: 3, max_gap: 0.6, bar: true },\n  clean:     { style: 'clean',   color: 'none',      punch_in: false, words_per_line: 4, max_gap: 0.7, bar: false },\n  neon:      { style: 'neon',    color: 'vivid',     punch_in: true,  words_per_line: 2, max_gap: 0.5, bar: true },\n  cinematic: { style: 'clean',   color: 'cinematic', punch_in: false, words_per_line: 4, max_gap: 0.9, bar: false },\n  podcast:   { style: 'boxed',   color: 'none',      punch_in: true,  words_per_line: 3, max_gap: 0.6, bar: true }\n};\nconst base = P[f['Editing style']] || P.classic;\nconst render = { ...base, sfx: !!(s.sfx || base.sfx), emph_zoom: !!(s.emph_zoom || base.emph_zoom),\n  track: s.track, keywords: s.keywords, music: s.music, music_vol: s.music_vol, layout: f['Layout'] || 'fit', bg: s.bg,\n  cam: s.cam, cam_w: s.cam_w, cam_h: s.cam_h, cta: s.cta, subs: true, trim_silence: true, ...(s.overrides || {}) };\nreturn [{ json: { ...s, upload: f['Upload to YouTube?'] !== 'no', render } }];"
       }
     },
     {
@@ -349,8 +350,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        2880,
-        140
+        3690,
+        300
       ],
       "parameters": {
         "conditions": {
@@ -374,6 +375,74 @@
           ]
         },
         "options": {}
+      }
+    },
+    {
+      "name": "Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3000,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "r1",
+              "leftValue": "={{ $('Edit style').first().json.review }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Wait for review",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3230,
+        160
+      ],
+      "webhookId": "7d1c2b3a-4e5f-4a6b-8c9d-0e1f2a3b4c5d",
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Review clips",
+        "formDescription": "={{ $('Attach info').all().map((x, i) => (i + 1) + '. ' + x.json.title + ' (' + x.json.path + ')').join('<br>') }}",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Skip clip numbers (optional)",
+              "placeholder": "e.g. 2,3"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Apply skips",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3460,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const all = $('Attach info').all();\nconst cfg = $('Edit style').first().json;\nconst skip = new Set();\nif (cfg.review) {\n  try { String($input.first().json['Skip clip numbers (optional)'] || '').split(/[ ,;]+/).forEach(n => { if (n) skip.add(parseInt(n)); }); } catch (e) {}\n}\nconst gap = Number(cfg.schedule_gap_hours) || 0, first = Number(cfg.first_publish_in_hours) || 1;\nconst out = []; let k = 0;\nall.forEach((it, i) => {\n  if (skip.has(i + 1)) return;\n  const j = { ...it.json };\n  if (gap > 0) j.publishAt = new Date(Date.now() + (first + k * gap) * 3600e3).toISOString();\n  k++; out.push({ json: j });\n});\nreturn out;"
       }
     }
   ],
@@ -481,7 +550,7 @@
       "main": [
         [
           {
-            "node": "Upload?",
+            "node": "Review?",
             "type": "main",
             "index": 0
           }
@@ -526,6 +595,46 @@
         [
           {
             "node": "Read file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for review": {
+      "main": [
+        [
+          {
+            "node": "Apply skips",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply skips": {
+      "main": [
+        [
+          {
+            "node": "Upload?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review?": {
+      "main": [
+        [
+          {
+            "node": "Wait for review",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Apply skips",
             "type": "main",
             "index": 0
           }
